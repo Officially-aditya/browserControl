@@ -1,10 +1,13 @@
 {
   "manifest_version": 3,
   "name": "browserControl",
-  "version": "0.5.5",
+  "version": "0.6.0",
   "description": "Securely connect local or remote AI clients to your existing Chrome through browserControl.",
   "minimum_chrome_version": "116",
-  "permissions": ["debugger", "tabs", "storage", "activeTab", "alarms"],
+  "permissions": ["debugger", "tabs", "storage", "activeTab", "alarms", "offscreen"],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
+  },
   "host_permissions": [
     "https://browsercontrol-relay-production.up.railway.app/*",
     "http://127.0.0.1/*"

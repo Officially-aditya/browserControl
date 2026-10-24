@@ -196,6 +196,8 @@ export class TabSession extends EventEmitter {
       };
       this.addSessionListener(`session:${sid}:Page.navigatedWithinDocument`, onNavigatedWithinDocument);
 
+      this.addSessionListener(`session:${sid}:Input.dragIntercepted`, params => this.emit("dragIntercepted", params));
+
       // 3. JavaScript dialog events (alert, confirm, prompt, beforeunload)
       const onDialogOpening = (params: {
         type: "alert" | "confirm" | "prompt" | "beforeunload";

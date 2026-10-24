@@ -46,6 +46,8 @@ describe.skipIf(!canaryConfigured)("Real Chrome extension -> local stdio MCP can
       headless: false,
       disableBackgroundNetworking: false,
       extraArgs: [
+        // Fresh macOS test profiles must not wait on the user's login keychain.
+        "--use-mock-keychain",
         "--disable-features=LocalNetworkAccessChecks,LocalNetworkAccessChecksWebSockets",
         `--disable-extensions-except=${extensionDir}`,
         `--load-extension=${extensionDir}`,
@@ -378,6 +380,97 @@ describe.skipIf(!canaryConfigured)("Real Chrome extension -> local stdio MCP can
       arguments: { observationId: metadata.observationId },
     });
     expect(reload.isError).toBeFalsy();
+  });
+
+  async function visionFixture() {
+    const result = await client.callTool({ name: "browser_navigate", arguments: { url: `${fixture.url}/vision-drag.html` } });
+    expect(result.isError).toBeFalsy();
+    for (let attempt = 0; attempt < 50; attempt++) {
+      const ready = await controller.session.send("Runtime.evaluate", {
+        expression: "location.pathname.endsWith('/vision-drag.html') && Boolean(window.fixtureState)", returnByValue: true,
+      }).catch(() => null);
+      if (ready?.result?.value) return;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw new Error("Vision fixture did not load");
+  }
+
+  function payload(result: any) {
+    expect(result.isError, JSON.stringify(result.content?.filter((item: any) => item.type === "text"))).toBeFalsy();
+    return JSON.parse(result.content[0].text);
+  }
+
+  it("preprocesses visible DOM targets and real canvas OCR locally, including crop coordinates", async () => {
+    await visionFixture();
+    const plain = payload(await client.callTool({ name: "browser_observe", arguments: { maxLongEdge: 1280 } }));
+    expect(plain.ocr.status).toBe("not_requested");
+    expect(plain.textSource).toBe("dom");
+    expect(plain.targets.some((target: any) => target.text === "Hidden below viewport")).toBe(false);
+    const button = plain.targets.find((target: any) => target.text === "Ready target");
+    expect(button.ref).toBeGreaterThan(0);
+    const hit = await controller.session.send("Runtime.evaluate", {
+      expression: `document.elementFromPoint(${button.x / 1000 * plain.viewportWidth}, ${button.y / 1000 * plain.viewportHeight}).id`,
+      returnByValue: true,
+    });
+    expect(hit.result.value).toBe("button");
+    const full = payload(await client.callTool({ name: "browser_observe", arguments: { ocr: true, maxLongEdge: 1280 } }));
+    expect(full.ocr.status, JSON.stringify(full.ocr)).toBe("ok");
+    expect(full.ocr.lines.some((line: any) => line.text.includes("LOCAL CANVAS TEXT"))).toBe(true);
+    const crop = payload(await client.callTool({ name: "browser_inspect", arguments: {
+      observationId: full.observationId,
+      x: 20 / full.viewportWidth * 1000, y: 390 / full.viewportHeight * 1000,
+      width: 630 / full.viewportWidth * 1000, height: 130 / full.viewportHeight * 1000, ocr: true,
+    } }));
+    expect(crop.ocr.status, JSON.stringify(crop.ocr)).toBe("ok");
+    const line = crop.ocr.lines.find((line: any) => line.text.includes("LOCAL CANVAS TEXT"));
+    expect(line).toBeTruthy();
+    const sourceX = crop.sourceRegion.x + line.x * crop.sourceRegion.width / 1000;
+    const sourceY = crop.sourceRegion.y + line.y * crop.sourceRegion.height / 1000;
+    expect(sourceX).toBeGreaterThan(50);
+    expect(sourceX).toBeLessThan(630);
+    expect(sourceY).toBeGreaterThan(420);
+    expect(sourceY).toBeLessThan(465);
+    console.info(`Screenshot preprocessing: DOM ${plain.processingMs}ms, cold OCR ${full.processingMs}ms, warm crop OCR ${crop.processingMs}ms`);
+  });
+
+  it("performs native HTML drag/drop from refs in one call and returns the next snapshot", async () => {
+    await visionFixture();
+    const observation = payload(await client.callTool({ name: "browser_observe", arguments: {} }));
+    const card = observation.targets.find((target: any) => target.text === "Drag card");
+    const drop = observation.targets.find((target: any) => target.text === "Drop here");
+    expect(card.draggable).toBe(true);
+    const startedAt = Date.now();
+    const result = payload(await client.callTool({ name: "browser_drag", arguments: {
+      observationId: observation.observationId, from: { ref: card.ref }, to: { ref: drop.ref },
+    } }));
+    expect(result.mode).toBe("html");
+    expect(result.snapshot.dom).toContain("Dropped card-1");
+    expect(result.snapshot.observationId).not.toBe(observation.observationId);
+    const state = await controller.session.send("Runtime.evaluate", { expression: "fixtureState", returnByValue: true });
+    expect(state.result.value.dropped).toBe("card-1");
+    console.info(`Native HTML drag plus verification snapshot: ${Date.now() - startedAt}ms`);
+  });
+
+  it("performs a pointer drag using normalized coordinates from an inspected crop", async () => {
+    await visionFixture();
+    const observation = payload(await client.callTool({ name: "browser_observe", arguments: {} }));
+    const crop = payload(await client.callTool({ name: "browser_inspect", arguments: {
+      observationId: observation.observationId, x: 0, y: 280 / observation.viewportHeight * 1000,
+      width: 700 / observation.viewportWidth * 1000, height: 100 / observation.viewportHeight * 1000,
+    } }));
+    const handle = crop.targets.find((target: any) => target.text === "Pointer handle");
+    const result = payload(await client.callTool({ name: "browser_drag", arguments: {
+      observationId: crop.observationId, from: { x: handle.x, y: handle.y }, to: { x: 800, y: handle.y },
+    } }));
+    expect(result.mode).toBe("pointer");
+    const state = await controller.session.send("Runtime.evaluate", {
+      expression: "({ ...fixtureState, left: document.getElementById('handle').getBoundingClientRect().left })", returnByValue: true,
+    });
+    expect(state.result.value.pointerMoves).toBeGreaterThan(2);
+    expect(state.result.value.pointerReleased).toBe(true);
+    expect(state.result.value.left).toBeCloseTo(520, 0);
+    expect(result.snapshot.pointer.x).toBeCloseTo(560 / observation.viewportWidth * 1000, 0);
+    expect(result.pointer).toEqual(result.snapshot.pointer);
   });
 
   it("bootstraps an http(s) navigation directly from a fresh blank tab", async () => {

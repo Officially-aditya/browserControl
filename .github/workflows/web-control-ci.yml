@@ -9,6 +9,8 @@ on:
     paths:
       - 'src/**'
       - 'extension/**'
+      - 'scripts/**'
+      - 'Dockerfile'
       - 'tests/**'
       - 'package*.json'
       - 'tsconfig.json'
@@ -55,6 +57,10 @@ jobs:
           node --check extension/oauth-bridge.js
           node --check extension/remote-approval.js
           if [ -f extension/keyboard.js ]; then node --check extension/keyboard.js; fi
+          node --check extension/observation.js
+          node --check extension/ocr.js
+          node --check extension/ocr-worker.js
+          node --check extension/drag.js
       - run: npm run build
       - name: Core tests
         run: npm run test:unit -- --maxWorkers=2

@@ -4,7 +4,7 @@
 
 browserControl gives an AI agent a screen, mouse, and keyboard connected to your existing Chrome session.
 
-The agent keeps using its own model for reasoning. browserControl does not add another model, browser, or automation runtime in the middle. It exposes Chrome through MCP, returns screenshots to the agent, and turns the agent's tool calls into real mouse, keyboard, navigation, and tab actions in the browser you already use.
+The agent keeps using its own model for reasoning. browserControl exposes Chrome through MCP, preprocesses screenshots and text locally, and turns the agent's tool calls into real mouse, keyboard, navigation, and tab actions in the browser you already use. Optional image-text recognition uses bundled local OCR, with no additional model API call.
 
 Local agents connect directly on the same machine. Remote agents use the browserControl relay only when they need a route back to your Chrome.
 
@@ -98,6 +98,24 @@ A connected agent can:
 - release its interactive-control lease when finished
 
 Coordinates use a normalized `0-1000` space, so the agent can reason against screenshots without depending on a particular display resolution.
+
+### Screenshot text and drag targets
+
+`browser_observe` and `browser_inspect` return the image plus `targets`: visible DOM text, element refs where available, normalized centers (`x`, `y`), and bounds. Use these coordinates directly. Inspected crops have their own coordinate space; their targets and OCR lines are relative to the crop's new `observationId`. The extension extracts text while capturing the image, requests compressed screenshots directly, and avoids re-encoding when no crop or resize is needed. `processingMs` reports local capture/preprocessing time, excluding agent reasoning and transport.
+
+For English text drawn into a canvas or image, pass `ocr: true`. Packaged Tesseract runs inside the extension and returns `ocr.lines`, each with text, confidence, center, and bounds. No screenshot is sent to an OCR service and no code or language data is downloaded at runtime. The worker is loaded on demand and reused; normal DOM pages skip OCR to stay fast. Use a crop for small text. OCR errors/timeouts are reported in `ocr.status` while retaining the image and DOM targets. DOM extraction covers the top document, is capped at 160 targets, and reports `truncated` when capped; frames, shadow trees, unlabeled graphics, and OCR mistakes still require visual inspection.
+
+For dragging, give `browser_drag` the endpoints in one call:
+
+```json
+{
+  "observationId": "<from the observation>",
+  "from": { "ref": 3 },
+  "to": { "text": "Drop here" }
+}
+```
+
+Each endpoint accepts `ref`, `selector`, `text`, or normalized `x`/`y`. Both endpoints must be visible. The extension generates a bounded, paced gesture, handles pointer/canvas drags and native HTML drag data, releases the button on failure, and returns a fresh `snapshot` for checking the result. `durationMs` defaults to 240 ms of movement; `holdMs` defaults to 60 ms and can be raised for press-and-hold widgets. Use the existing 2–50-point `path` instead of `from`/`to` only when intermediate waypoints matter. The direct CDP controller uses the same drag executor.
 
 ### Queue known actions in one call
 
@@ -307,6 +325,8 @@ Clone the repository:
 ```bash
 git clone https://github.com/Officially-aditya/browserControl.git
 cd browserControl
+npm ci
+npm run build
 ```
 
 Open:
@@ -321,6 +341,8 @@ Then:
 2. click **Load unpacked**
 3. select the repository's `extension/` directory
 4. keep the extension enabled
+
+The build also packages the OCR runtime and English data into `extension/vendor/ocr/`. Run it before loading or distributing the extension; generated vendor files are not committed. After updating, rebuild and reload the extension at `chrome://extensions`, then restart the MCP process so agents receive the updated tool schemas.
 
 The extension can now discover a local browserControl process automatically. You only need to enable remote access in the popup if you want to connect a hosted agent.
 

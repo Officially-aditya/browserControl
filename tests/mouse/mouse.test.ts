@@ -103,6 +103,7 @@ describe("Mouse & Drag Controllers with InputStateManager", () => {
   it("should execute multi-point drag path with intermediate steps", async () => {
     const sentMessages: Array<{ method: string; params: any }> = [];
     const mockSession = {
+      on: vi.fn(), off: vi.fn(),
       send: vi.fn().mockImplementation((method: string, params: any) => {
         sentMessages.push({ method, params });
         return Promise.resolve({});
@@ -117,12 +118,29 @@ describe("Mouse & Drag Controllers with InputStateManager", () => {
       { x: 200, y: 150 },
     ]);
 
-    expect(sentMessages[0].params.type).toBe("mouseMoved");
-    expect(sentMessages[1].params.type).toBe("mousePressed");
-    const lastEvent = sentMessages[sentMessages.length - 1];
+    const mouseEvents = sentMessages.filter(message => message.method === "Input.dispatchMouseEvent");
+    expect(mouseEvents[0].params.type).toBe("mouseMoved");
+    expect(mouseEvents[1].params.type).toBe("mousePressed");
+    const lastEvent = mouseEvents[mouseEvents.length - 1];
     expect(lastEvent.params.type).toBe("mouseReleased");
     expect(lastEvent.params.x).toBe(200);
     expect(lastEvent.params.y).toBe(150);
+  });
+
+  it("preserves other held buttons and modifiers during a drag", async () => {
+    const mockSession = { on: vi.fn(), off: vi.fn(), send: vi.fn(async () => ({})) } as any;
+    const inputState = new InputStateManager();
+    inputState.setMouseDown("right");
+    inputState.setKeyDown("Shift");
+    await new DragController(mockSession, inputState).drag([{ x: 10, y: 10 }, { x: 90, y: 90 }]);
+    expect(mockSession.send).toHaveBeenCalledWith("Input.dispatchMouseEvent", expect.objectContaining({
+      type: "mousePressed", buttons: 3, modifiers: 8,
+    }));
+    expect(mockSession.send).toHaveBeenCalledWith("Input.dispatchMouseEvent", expect.objectContaining({
+      type: "mouseReleased", buttons: 2, modifiers: 8,
+    }));
+    expect(inputState.buttonsBitmask).toBe(2);
+    expect(inputState.modifierBitmask).toBe(8);
   });
 
   it("should reset held mouse buttons without erasing held keyboard state", async () => {

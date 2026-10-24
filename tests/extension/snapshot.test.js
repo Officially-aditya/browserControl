@@ -54,6 +54,31 @@ function domSnapshot(elements, width = 1265, height = 800, activeElement = null)
 }
 
 describe("extension snapshot planning", () => {
+  it("does not publish old screenshot coordinates as fresh when the page changes during OCR", async () => {
+    let harness;
+    const rememberObservation = vi.fn();
+    const dependencies = {
+      ensureAttached: async () => 1,
+      chrome: { tabs: { get: async () => ({ url: "https://example.com", title: "Form" }) } },
+      viewport: async () => ({ width: 1000, height: 800 }),
+      captureScreenshot: vi.fn(),
+      captureViewportScreenshot: async () => ({ data: "image", width: 1000, height: 800, scale: 1 }),
+      observationTargets: async () => ({ targets: [] }),
+      recognizeScreenshot: async () => { harness.invalidate(); return { status: "ok", lines: [] }; },
+      rememberObservation,
+      crypto: { randomUUID: () => "image" }, pointerMetadata: () => ({}), mimeType: () => "image/jpeg",
+    };
+    harness = new Function(...Object.keys(dependencies), `
+      let visualEpoch = 1;
+      const attachedTabId = 1;
+      ${functionSource("assertCaptureCurrent")}
+      ${functionSource("observe")}
+      return { observe, invalidate: () => visualEpoch++ };
+    `)(...Object.values(dependencies));
+    await expect(harness.observe({ ocr: true })).rejects.toMatchObject({ code: "STALE_OBSERVATION" });
+    expect(rememberObservation).not.toHaveBeenCalled();
+  });
+
   it("round-trips snapshot coordinates using the same viewport dimensions as the observation", async () => {
     const context = page([element("near-right", { left: 1190, top: 190 })]);
     const rememberObservation = vi.fn();

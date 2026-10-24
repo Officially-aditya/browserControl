@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Observation and drag fixture</title>
+<style>
+  body { margin: 24px; font: 20px sans-serif; }
+  #card, #drop { position: absolute; top: 160px; width: 160px; height: 80px; background: #ddd; display: grid; place-items: center; }
+  #card { left: 30px; } #drop { left: 500px; background: #cfc; }
+  #handle { position: absolute; left: 40px; top: 300px; width: 80px; height: 50px; background: #acf; touch-action: none; cursor: grab; }
+  canvas { position: absolute; left: 30px; top: 400px; border: 1px solid #aaa; }
+  #offscreen { position: absolute; top: 2000px; }
+</style>
+<h1>Drag playground</h1>
+<button id="button">Ready target</button>
+<div id="card" draggable="true">Drag card</div>
+<div id="drop" role="button" tabindex="0">Drop here</div>
+<div id="handle" role="slider" aria-label="Pointer handle"></div>
+<canvas id="raster" width="600" height="100"></canvas>
+<div id="offscreen">Hidden below viewport</div>
+<script>
+  window.fixtureState = { dropped: null, pointerMoves: 0, pointerReleased: false };
+  const card = document.getElementById('card'), drop = document.getElementById('drop');
+  card.addEventListener('dragstart', e => { e.dataTransfer.setData('text/plain', 'card-1'); e.dataTransfer.effectAllowed = 'move'; });
+  drop.addEventListener('dragover', e => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; });
+  drop.addEventListener('drop', e => { e.preventDefault(); fixtureState.dropped = e.dataTransfer.getData('text/plain'); drop.textContent = 'Dropped ' + fixtureState.dropped; });
+  const handle = document.getElementById('handle');
+  handle.addEventListener('pointerdown', e => { fixtureState.pointerReleased = false; handle.setPointerCapture(e.pointerId); });
+  handle.addEventListener('pointermove', e => {
+    if (e.buttons !== 1) return;
+    fixtureState.pointerMoves++;
+    handle.style.left = (e.clientX - 40) + 'px';
+  });
+  handle.addEventListener('pointerup', () => { fixtureState.pointerReleased = true; });
+  const ctx = document.getElementById('raster').getContext('2d');
+  ctx.fillStyle = 'white'; ctx.fillRect(0, 0, 600, 100);
+  ctx.fillStyle = 'black'; ctx.font = '36px Arial'; ctx.fillText('LOCAL CANVAS TEXT', 20, 60);
+</script>

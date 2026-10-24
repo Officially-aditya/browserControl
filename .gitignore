@@ -1,5 +1,6 @@
 node_modules
 dist
+extension/vendor/ocr/
 .DS_Store
 screenshot*.png
 *.log

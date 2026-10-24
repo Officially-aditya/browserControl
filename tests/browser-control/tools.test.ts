@@ -202,10 +202,35 @@ describe("canonical browserControl tools", () => {
     expect(result.content).toEqual([
       {
         type: "text",
-        text: JSON.stringify({ observationId: "obs-1", visualEpoch: 1 }, null, 2),
+        text: JSON.stringify({ observationId: "obs-1", visualEpoch: 1 }),
       },
       { type: "image", data: "ZmFrZQ==", mimeType: "image/jpeg" },
     ]);
+  });
+
+  it("passes endpoint drags and local OCR through the canonical transport", async () => {
+    const route = fakeRoute();
+    const args = { observationId: "obs-1", from: { ref: 2 }, to: { text: "Drop here" }, holdMs: 300 };
+    await handleBrowserToolCall(route, "client-a", "browser_drag", args);
+    expect(route.bridge.call).toHaveBeenCalledWith("drag", args);
+    await handleBrowserToolCall(route, "client-a", "browser_observe", { ocr: true });
+    expect(route.bridge.call).toHaveBeenCalledWith("observe", { ocr: true });
+  });
+
+  it("rejects ambiguous, unbounded, or incomplete drag gestures before dispatch", async () => {
+    for (const args of [
+      { from: { ref: 1 } },
+      { from: { x: 1001, y: 0 }, to: { ref: 2 } },
+      { from: { ref: 1, selector: "#x" }, to: { ref: 2 } },
+      { from: { ref: 1 }, to: { ref: 2 }, durationMs: Infinity },
+      { path: [{ x: 0, y: 0 }] },
+      { path: [{ x: 0, y: 0 }, { x: 100, y: 100 }], from: { ref: 1 } },
+    ]) {
+      const route = fakeRoute();
+      const result = await handleBrowserToolCall(route, "client-a", "browser_drag", { observationId: "obs-1", ...args });
+      expect(result.isError).toBe(true);
+      expect(route.bridge.call).not.toHaveBeenCalled();
+    }
   });
 
   it("blocks unsafe navigation before the extension bridge", async () => {

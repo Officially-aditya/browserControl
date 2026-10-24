@@ -2,13 +2,14 @@
 export async function captureViewportScreenshot(capture, viewport, options = {}) {
   const { format = "jpeg", quality = 82, maxLongEdge, region } = options;
   const shot = await capture({
-    format: "png",
+    format,
+    ...(format === "png" ? {} : { quality }),
     fromSurface: true,
     captureBeyondViewport: false,
     optimizeForSpeed: true,
   });
   const bytes = Uint8Array.from(atob(shot.data), (char) => char.charCodeAt(0));
-  const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+  const bitmap = await createImageBitmap(new Blob([bytes], { type: `image/${format}` }));
   try {
     const pixelScaleX = bitmap.width / viewport.surfaceWidth;
     const pixelScaleY = bitmap.height / viewport.surfaceHeight;
@@ -18,6 +19,9 @@ export async function captureViewportScreenshot(capture, viewport, options = {})
     const scale = maxLongEdge ? Math.min(1, maxLongEdge / Math.max(sourceWidth, sourceHeight)) : 1;
     const width = Math.max(1, Math.round(sourceWidth * scale));
     const height = Math.max(1, Math.round(sourceHeight * scale));
+    if (source.x === 0 && source.y === 0 && width === bitmap.width && height === bitmap.height) {
+      return { data: shot.data, width, height, scale: width / source.width };
+    }
     const canvas = new OffscreenCanvas(width, height);
     canvas.getContext("2d").drawImage(
       bitmap,

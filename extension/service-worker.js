@@ -11,6 +11,9 @@ import { createLocalConnection } from "./local-connection.js";
 import { keyDefinition, keyEvents } from "./keyboard.js";
 import { normalizeProfileMap, parseProfileDate, readProfileControls, profileTarget, fillProfileFields } from "./profile-map.js";
 import { captureViewportScreenshot } from "./screenshot.js";
+import { normalizedBox, readVisualTargets } from "./observation.js";
+import { recognizeScreenshot } from "./ocr.js";
+import { dispatchDragGesture } from "./drag.js";
 import {
   randomBetween, gaussianRandom, bezierPath, stepTimings,
   preClickDelayMs, clickHoldMs, clickJitter,
@@ -561,13 +564,15 @@ async function send(method, params = {}) {
 }
 
 async function viewport() {
-  const metrics = await send("Page.getLayoutMetrics");
-  const vv = metrics.cssVisualViewport || metrics.visualViewport;
   // Native screenshots include scrollbars; CSS visual viewport dimensions do not.
-  const surface = await send("Runtime.evaluate", {
-    expression: "({ width: innerWidth / (visualViewport?.scale || 1), height: innerHeight / (visualViewport?.scale || 1) })",
-    returnByValue: true,
-  });
+  const [metrics, surface] = await Promise.all([
+    send("Page.getLayoutMetrics"),
+    send("Runtime.evaluate", {
+      expression: "({ width: innerWidth / (visualViewport?.scale || 1), height: innerHeight / (visualViewport?.scale || 1) })",
+      returnByValue: true,
+    }),
+  ]);
+  const vv = metrics.cssVisualViewport || metrics.visualViewport;
   return {
     width: vv?.clientWidth ?? vv?.width,
     height: vv?.clientHeight ?? vv?.height,
@@ -656,15 +661,21 @@ function normalizedPointToSource(x, y, record) {
 }
 
 async function observe(params = {}) {
+  const startedAt = performance.now();
   const tabId = await ensureAttached();
-  const tab = await chrome.tabs.get(tabId);
-  const vp = await viewport();
+  const epoch = visualEpoch;
+  const [tab, vp] = await Promise.all([chrome.tabs.get(tabId), viewport()]);
   const format = params.format || "jpeg";
   const quality = params.quality ?? 82;
   const maxLongEdge = Math.min(2000, Math.max(480, Number(params.maxLongEdge) || 1280));
-  const shot = await captureViewportScreenshot(captureScreenshot, vp, { format, quality, maxLongEdge });
-  const observationId = `${tabId}:${visualEpoch}:${crypto.randomUUID()}`;
   const sourceRegion = { x: 0, y: 0, width: vp.width, height: vp.height };
+  const [shot, text] = await Promise.all([
+    captureViewportScreenshot(captureScreenshot, vp, { format, quality, maxLongEdge }),
+    observationTargets(sourceRegion),
+  ]);
+  const ocr = params.ocr === true ? await recognizeScreenshot(shot, format) : { status: "not_requested" };
+  assertCaptureCurrent(tabId, epoch);
+  const observationId = `${tabId}:${visualEpoch}:${crypto.randomUUID()}`;
   rememberObservation({ observationId, tabId, visualEpoch, sourceRegion, viewportWidth: vp.width, viewportHeight: vp.height });
   return {
     observationId,
@@ -681,18 +692,29 @@ async function observe(params = {}) {
     pointer: pointerMetadata(),
     kind: "overview",
     coordinateSpace: "normalized_1000",
+    ...text,
+    ocr,
+    processingMs: Math.round(performance.now() - startedAt),
     mimeType: mimeType(format),
     image: shot.data,
   };
 }
 
 async function inspectRegion(params = {}) {
+  const startedAt = performance.now();
   const source = assertFresh(params.observationId);
+  const tabId = attachedTabId;
+  const epoch = visualEpoch;
   const vp = await viewport();
   const region = normalizedRegionToSource(params, source.sourceRegion);
   const format = params.format || "png";
   const quality = params.quality ?? 90;
-  const shot = await captureViewportScreenshot(captureScreenshot, vp, { format, quality, region });
+  const [shot, text] = await Promise.all([
+    captureViewportScreenshot(captureScreenshot, vp, { format, quality, region, maxLongEdge: 2000 }),
+    observationTargets(region),
+  ]);
+  const ocr = params.ocr === true ? await recognizeScreenshot(shot, format) : { status: "not_requested" };
+  assertCaptureCurrent(tabId, epoch);
   const observationId = `${attachedTabId}:${visualEpoch}:${crypto.randomUUID()}`;
   rememberObservation({ observationId, tabId: attachedTabId, visualEpoch, sourceRegion: region, viewportWidth: vp.width, viewportHeight: vp.height });
   return {
@@ -707,9 +729,33 @@ async function inspectRegion(params = {}) {
     pointer: pointerMetadata(),
     kind: "region",
     coordinateSpace: "normalized_1000",
+    ...text,
+    ocr,
+    processingMs: Math.round(performance.now() - startedAt),
     mimeType: mimeType(format),
     image: shot.data,
   };
+}
+
+function assertCaptureCurrent(tabId, epoch) {
+  if (tabId !== attachedTabId || epoch !== visualEpoch) {
+    throw Object.assign(new Error("Page changed during screenshot processing; capture a fresh observation"), { code: "STALE_OBSERVATION" });
+  }
+}
+
+async function observationTargets(region) {
+  try {
+    const result = await send("Runtime.evaluate", {
+      expression: `(() => { ${ELEMENT_INDEX_HELPERS}
+        return (${readVisualTargets.toString()})(${JSON.stringify(region)}, bcInteractiveElements(), ${normalizedBox.toString()});
+      })()`,
+      returnByValue: true,
+    });
+    if (result.exceptionDetails || !result.result?.value) throw new Error("Page text extraction unavailable");
+    return { textSource: "dom", ...result.result.value };
+  } catch (error) {
+    return { textSource: "unavailable", targets: [], textError: error.message };
+  }
 }
 
 // Page-side helpers shared by browser_snapshot and every ref-based resolver. A ref is the
@@ -728,6 +774,7 @@ const ELEMENT_INDEX_HELPERS = `
   }
   function bcInteractive(el) {
     const tag = el.tagName;
+    if (el.getAttribute('draggable') === 'true') return true;
     if (['A','BUTTON','INPUT','SELECT','TEXTAREA','DETAILS','SUMMARY'].includes(tag)) return true;
     // Styled choices often hide the native input and make its label the visible target.
     if (tag === 'LABEL' && el.control && ['radio','checkbox'].includes(el.control.type) && !bcVisible(el.control)) return true;
@@ -1070,41 +1117,69 @@ async function mouseClick(params, clickCount = 1) {
 
 async function drag(params) {
   const record = assertFresh(params.observationId);
-  if (!Array.isArray(params.path) || params.path.length < 2) throw new Error("drag path requires at least two points");
-  if (params.path.length > 50) throw new Error("drag path must have at most 50 points");
-  const points = params.path.map((point) => normalizedPointToSource(point.x, point.y, record));
-
-  // Move to start with Bézier
-  const first = points[0];
-  await humanMouseMoveTo(first.x, first.y);
-  await sleep(randomBetween(30, 60));
-
-  // Press
-  await send("Input.dispatchMouseEvent", { type: "mousePressed", x: first.x, y: first.y, button: "left", clickCount: 1 });
-  await sleep(randomBetween(30, 60));
-
-  // Drag through waypoints with sub-steps
-  for (let i = 1; i < points.length; i++) {
-    const from = points[i - 1];
-    const to = points[i];
-    const dist = Math.hypot(to.x - from.x, to.y - from.y);
-    const subSteps = Math.max(1, Math.ceil(dist / 20));
-    for (let s = 1; s <= subSteps; s++) {
-      const t = s / subSteps;
-      const x = Math.round(from.x + (to.x - from.x) * t);
-      const y = Math.round(from.y + (to.y - from.y) * t);
-      await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "left", buttons: 1 });
-      await sleep(randomBetween(8, 16));
+  const tabId = attachedTabId;
+  const contextEpoch = controlContextEpoch;
+  const durationMs = params.durationMs ?? 240;
+  const holdMs = params.holdMs ?? 60;
+  if (!Number.isFinite(durationMs) || durationMs < 100 || durationMs > 2000
+      || !Number.isFinite(holdMs) || holdMs < 0 || holdMs > 1500) {
+    throw new Error("drag durationMs must be 100–2000 and holdMs must be 0–1500");
+  }
+  let points;
+  if (params.path != null) {
+    if (params.from != null || params.to != null) throw new Error("Use path OR from/to for a drag");
+    if (!Array.isArray(params.path) || params.path.length < 2 || params.path.length > 50) {
+      throw new Error("drag path must have 2–50 points");
+    }
+    points = params.path.map(point => normalizedPointToSource(point.x, point.y, record));
+  } else {
+    points = [];
+    for (const target of [params.from, params.to]) {
+      if (!target || typeof target !== "object") throw new Error("drag needs from and to targets");
+      if (target.x != null || target.y != null) {
+        points.push(normalizedPointToSource(target.x, target.y, record));
+      } else {
+        // Resolve without scrolling: scrolling one endpoint can move the other.
+        const rect = await resolveElement(target, false);
+        const left = Math.max(0, rect.x - rect.width / 2);
+        const top = Math.max(0, rect.y - rect.height / 2);
+        const right = Math.min(record.viewportWidth, rect.x + rect.width / 2);
+        const bottom = Math.min(record.viewportHeight, rect.y + rect.height / 2);
+        if (left >= right || top >= bottom) throw new Error("Drag endpoints must be visible; scroll and observe first");
+        points.push({ x: (left + right) / 2, y: (top + bottom) / 2 });
+      }
     }
   }
-
-  // Release
-  const last = points[points.length - 1];
-  await sleep(randomBetween(30, 60));
-  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: last.x, y: last.y, button: "left", clickCount: 1 });
-  setPointerFromRecordPoint(last, record, "agent");
-  invalidateVisualState("agent-drag");
-  return { success: true, visualEpoch, pointer: pointerMetadata() };
+  assertFresh(params.observationId);
+  // Bind every command, including cleanup, to the original tab.
+  const command = async (method, input) => {
+    const window = beginAgentInputWindow(method, input);
+    try { return await chrome.debugger.sendCommand({ tabId }, method, input); }
+    finally { endAgentInputWindow(window); }
+  };
+  let result;
+  try {
+    result = await dispatchDragGesture({
+      path: points, durationMs, holdMs, send: command,
+      subscribe: handler => {
+        const listener = (source, method, event) => {
+          if (source.tabId === tabId && method === "Input.dragIntercepted") handler(event);
+        };
+        chrome.debugger.onEvent.addListener(listener);
+        return () => chrome.debugger.onEvent.removeListener(listener);
+      },
+      check: () => {
+        if (paused) throw Object.assign(new Error("Browser control is paused"), { code: "CONTROL_PAUSED" });
+        if (attachedTabId !== tabId || contextEpoch !== controlContextEpoch) {
+          throw Object.assign(new Error("Page changed during drag"), { code: "STALE_OBSERVATION" });
+        }
+      },
+    });
+    setPointerFromRecordPoint(result.point, record, "agent");
+  } finally {
+    invalidateVisualState("agent-drag");
+  }
+  return { success: true, visualEpoch, pointer: pointerMetadata(), mode: result.mode, snapshot: await snapshot() };
 }
 
 async function scroll(params) {
@@ -1213,7 +1288,7 @@ async function keypress(params) {
   return { success: true, visualEpoch };
 }
 
-const RESOLVE_ELEMENT_SCRIPT = `(selector, ref, text) => {
+const RESOLVE_ELEMENT_SCRIPT = `(selector, ref, text, scroll = true) => {
   ${ELEMENT_INDEX_HELPERS}
   const vis = bcVisible;
 
@@ -1239,7 +1314,7 @@ const RESOLVE_ELEMENT_SCRIPT = `(selector, ref, text) => {
   if (el.tagName === 'INPUT' && (el.type === 'radio' || el.type === 'checkbox') && el.labels && el.labels[0]) {
     el = el.labels[0];
   }
-  el.scrollIntoView?.({ block: 'center', inline: 'center', behavior: 'instant' });
+  if (scroll) el.scrollIntoView?.({ block: 'center', inline: 'center', behavior: 'instant' });
   let r = el.getBoundingClientRect();
   if ((r.width <= 0 || r.height <= 0) && (el.firstElementChild || el.querySelector('span, div, p'))) {
     const child = el.firstElementChild || el.querySelector('span, div, p');
@@ -1257,7 +1332,7 @@ const RESOLVE_ELEMENT_SCRIPT = `(selector, ref, text) => {
   };
 }`;
 
-async function resolveElement(params = {}) {
+async function resolveElement(params = {}, scroll = true) {
   await ensureAttached();
   const selector = params.selector ? String(params.selector) : null;
   const ref = typeof params.ref === "number" ? params.ref : null;
@@ -1268,7 +1343,7 @@ async function resolveElement(params = {}) {
   }
 
   const res = await send("Runtime.evaluate", {
-    expression: `(${RESOLVE_ELEMENT_SCRIPT})(${JSON.stringify(selector)}, ${JSON.stringify(ref)}, ${JSON.stringify(text)})`,
+    expression: `(${RESOLVE_ELEMENT_SCRIPT})(${JSON.stringify(selector)}, ${JSON.stringify(ref)}, ${JSON.stringify(text)}, ${scroll})`,
     returnByValue: true,
     awaitPromise: true,
   });
@@ -2273,6 +2348,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.target === "browsercontrol-ocr") return;
   (async () => {
     if (message.type === "getStatus") {
       const stored = await chrome.storage.local.get(null);

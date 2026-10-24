@@ -21,6 +21,18 @@ const POINT_PROPERTIES = {
   x: { type: "number", minimum: 0, maximum: 1000 },
   y: { type: "number", minimum: 0, maximum: 1000 },
 } as const;
+const DRAG_TARGET_SCHEMA = {
+  type: "object",
+  properties: {
+    x: { type: "number", minimum: 0, maximum: 1000 },
+    y: { type: "number", minimum: 0, maximum: 1000 },
+    ref: { type: "integer", minimum: 1 },
+    selector: { type: "string", minLength: 1, maxLength: 2000 },
+    text: { type: "string", minLength: 1, maxLength: 500 },
+  },
+  oneOf: [{ required: ["x", "y"] }, { required: ["ref"] }, { required: ["selector"] }, { required: ["text"] }],
+  additionalProperties: false,
+};
 
 function toolError(error: any) {
   return {
@@ -40,7 +52,7 @@ function imageResult(observation: any) {
   const { image, mimeType, ...metadata } = observation;
   return {
     content: [
-      { type: "text" as const, text: JSON.stringify(metadata, null, 2) },
+      { type: "text" as const, text: JSON.stringify(metadata) },
       { type: "image" as const, data: image, mimeType },
     ],
   };
@@ -55,13 +67,14 @@ export function browserTools(): Tool[] {
     { name: "browser_status", description: "Check this browserControl device, active-tab/bootstrap state, logical browser pointer position/source, latest freshness invalidation reason, local pause state, and exclusive-control lease status. Pointer coordinates are viewport-normalized 0-1000 and describe browserControl's logical pointer, not the OS cursor.", inputSchema: EMPTY_SCHEMA },
     {
       name: "browser_observe",
-      description: "Capture a screenshot of the currently shared Chrome tab. Coordinates use normalized 0-1000 values. This is slower than browser_snapshot but gives visual context for image-heavy or canvas-based pages. Prefer browser_snapshot for most tasks.",
+      description: "Capture the shared Chrome tab with extension-extracted visible text, targets, and normalized 0-1000 centers/bounds. Use targets[].x/y directly: no manual normalization or second snapshot is needed. Set ocr:true for English text drawn into images/canvases; OCR runs locally in the extension and returns ocr.lines with the same ready-to-use coordinates. OCR adds processing time, so leave it off for ordinary DOM text. Prefer browser_snapshot when an image is unnecessary. Use browser_drag with from/to targets for dragging; the extension generates the gesture.",
       inputSchema: {
         type: "object" as const,
         properties: {
           format: { type: "string", enum: ["jpeg", "png", "webp"], default: "jpeg" },
           quality: { type: "number", minimum: 1, maximum: 100, default: 82 },
           maxLongEdge: { type: "number", minimum: 480, maximum: 2000, default: 1280 },
+          ocr: { type: "boolean", default: false, description: "Read raster text locally (English). Use only when DOM targets lack the needed text." },
         },
         additionalProperties: false,
       },
@@ -77,7 +90,7 @@ export function browserTools(): Tool[] {
     },
     {
       name: "browser_inspect",
-      description: "Capture a higher-detail sub-region of an observation. The returned crop has its own normalized 0-1000 coordinate space mapped back to the source viewport. Pointer metadata remains viewport-normalized rather than crop-relative.",
+      description: "Capture a higher-detail crop with visible text and target centers/bounds already normalized to this crop's 0-1000 space. Use the returned coordinates and new observationId directly. Set ocr:true to read English text inside images/canvases locally. Pointer metadata remains viewport-normalized. Crops are capped at a 2000-pixel long edge.",
       inputSchema: {
         type: "object" as const,
         properties: {
@@ -88,6 +101,7 @@ export function browserTools(): Tool[] {
           height: { type: "number", exclusiveMinimum: 0, maximum: 1000 },
           format: { type: "string", enum: ["jpeg", "png", "webp"], default: "png" },
           quality: { type: "number", minimum: 1, maximum: 100, default: 90 },
+          ocr: { type: "boolean", default: false },
         },
         required: ["observationId", "x", "y", "width", "height"],
         additionalProperties: false,
@@ -98,11 +112,15 @@ export function browserTools(): Tool[] {
     { name: "browser_double_click", description: "Double-click at normalized coordinates from a specific observation and update the logical pointer position.", inputSchema: { type: "object" as const, properties: { ...POINT_PROPERTIES, button: { type: "string", enum: ["left", "right", "middle"], default: "left" } }, required: ["observationId", "x", "y"], additionalProperties: false } },
     {
       name: "browser_drag",
-      description: "Drag through a normalized waypoint path planned against one observation. Logical pointer state finishes at the final waypoint.",
+      description: "Complete a drag in ONE call: supply from and to using target refs, selectors, visible text, or normalized x/y from the observation. Example: {observationId: '…', from: {ref: 3}, to: {ref: 7}}. The extension resolves endpoints, generates and paces movement, handles pointer/canvas and native HTML drops, and returns a fresh snapshot for verification. Do not calculate intermediate points or make separate move calls. Both endpoints must already be visible. Use path (2–50 normalized points) only for a curved route/drawing. durationMs sets movement time; holdMs allows press-and-hold widgets. Logical pointer finishes at the endpoint.",
       inputSchema: {
         type: "object" as const,
         properties: {
           observationId: { type: "string" },
+          from: DRAG_TARGET_SCHEMA,
+          to: DRAG_TARGET_SCHEMA,
+          durationMs: { type: "number", minimum: 100, maximum: 2000, default: 240 },
+          holdMs: { type: "number", minimum: 0, maximum: 1500, default: 60 },
           path: {
             type: "array",
             minItems: 2,
@@ -118,7 +136,11 @@ export function browserTools(): Tool[] {
             },
           },
         },
-        required: ["observationId", "path"],
+        required: ["observationId"],
+        oneOf: [
+          { required: ["path"], not: { anyOf: [{ required: ["from"] }, { required: ["to"] }] } },
+          { required: ["from", "to"], not: { required: ["path"] } },
+        ],
         additionalProperties: false,
       },
     },
@@ -445,8 +467,29 @@ function assertAllowedCall(method: string, args: Record<string, any>): Record<st
       }
     }
   } else if (method === "drag") {
-    if (Array.isArray(next.path) && next.path.length > 50) {
-      throw Object.assign(new Error("drag path must have at most 50 points"), { code: "INPUT_TOO_LARGE" });
+    const invalid = (message: string) => { throw Object.assign(new Error(message), { code: "INVALID_PARAM" }); };
+    const point = (value: any) => value && [value.x, value.y].every(n => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 1000);
+    if (next.path != null) {
+      if (next.from != null || next.to != null) invalid("Use path OR from/to for a drag");
+      if (Array.isArray(next.path) && next.path.length > 50) {
+        throw Object.assign(new Error("drag path must have at most 50 points"), { code: "INPUT_TOO_LARGE" });
+      }
+      if (!Array.isArray(next.path) || next.path.length < 2 || !next.path.every(point)) invalid("drag path needs 2–50 normalized points");
+    } else {
+      for (const target of [next.from, next.to]) {
+        if (!target || typeof target !== "object") invalid("drag needs from and to targets");
+        const kinds = [target?.x != null || target?.y != null, target?.ref != null, target?.selector != null, target?.text != null];
+        if (kinds.filter(Boolean).length !== 1) invalid("Each drag target needs exactly one of x/y, ref, selector, or text");
+        if (kinds[0] && !point(target)) invalid("Drag coordinates must be within 0–1000");
+        if (kinds[1] && (!Number.isInteger(target.ref) || target.ref < 1)) invalid("Drag ref must be a positive integer");
+        for (const [field, max] of [["selector", 2000], ["text", 500]] as const) {
+          if (target[field] != null && (typeof target[field] !== "string" || !target[field].trim() || target[field].length > max)) invalid(`Invalid drag ${field}`);
+        }
+      }
+    }
+    for (const [field, min, max] of [["durationMs", 100, 2000], ["holdMs", 0, 1500]] as const) {
+      const value = next[field];
+      if (value != null && (typeof value !== "number" || !Number.isFinite(value) || value < min || value > max)) invalid(`Invalid drag ${field}`);
     }
   } else if (method === "scroll") {
     for (const field of ["deltaX", "deltaY"] as const) {
