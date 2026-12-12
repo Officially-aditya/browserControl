@@ -545,18 +545,8 @@ export async function handleBrowserToolCall(
       case "browser_snapshot": return textResult(await route.bridge.call("snapshot", args));
       case "browser_inspect": return imageResult(await route.bridge.call("inspect_region", args));
       case "browser_move": return textResult(await mutate("move", args));
-      case "browser_click": {
-        try {
-          return textResult(await mutate("click", args));
-        } catch (e: any) {
-          if (e?.code === "STALE_OBSERVATION" && args.observationId) {
-            const snap = await route.bridge.call("snapshot", {});
-            args.observationId = snap.observationId;
-            return textResult(await mutate("click", args));
-          }
-          throw e;
-        }
-      }
+      // A new snapshot may have a different target or crop at the same coordinates.
+      case "browser_click": return textResult(await mutate("click", args));
       case "browser_double_click": return textResult(await mutate("double_click", args));
       case "browser_drag": return textResult(await mutate("drag", args));
       case "browser_scroll": return textResult(await mutate("scroll", args));

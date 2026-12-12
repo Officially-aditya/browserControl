@@ -54,6 +54,37 @@ function domSnapshot(elements, width = 1265, height = 800, activeElement = null)
 }
 
 describe("extension snapshot planning", () => {
+  it("waits for the viewport to settle, times out during continuous resizing and recovers", async () => {
+    vi.useFakeTimers();
+    try {
+      const send = vi.fn(async method => method === "Page.getLayoutMetrics"
+        ? { cssVisualViewport: { clientWidth: 900, clientHeight: 600 } }
+        : { result: { value: { width: 900, height: 600 } } });
+      const harness = new Function("send", `
+        ${variableSource("sleep")}
+        ${variableSource("VIEWPORT_QUIET_MS")}
+        let lastViewportChangeAt = Date.now();
+        ${functionSource("viewport")}
+        return { viewport, resize: () => { lastViewportChangeAt = Date.now(); } };
+      `)(send);
+      const resizing = setInterval(harness.resize, 16);
+      const timeout = expect(harness.viewport()).rejects.toMatchObject({ code: "STALE_OBSERVATION" });
+      await vi.advanceTimersByTimeAsync(1000);
+      await timeout;
+      expect(send).not.toHaveBeenCalled();
+
+      clearInterval(resizing);
+      const next = harness.viewport();
+      await vi.advanceTimersByTimeAsync(150);
+      await expect(next).resolves.toMatchObject({ width: 900, height: 600 });
+      // Once stable, later observations can read immediately without another timer.
+      await expect(harness.viewport()).resolves.toMatchObject({ width: 900, height: 600 });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("does not publish old screenshot coordinates as fresh when the page changes during OCR", async () => {
     let harness;
     const rememberObservation = vi.fn();

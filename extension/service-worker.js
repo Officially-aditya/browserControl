@@ -15,12 +15,12 @@ import { normalizedBox, readVisualTargets } from "./observation.js";
 import { recognizeScreenshot } from "./ocr.js";
 import { dispatchDragGesture } from "./drag.js";
 import {
-  randomBetween, gaussianRandom, bezierPath, stepTimings,
+  randomBetween, gaussianRandom,
   preClickDelayMs, clickHoldMs, clickJitter,
   keyHoldMs, charFlightMs, wordPauseMs, shortcutHoldMs,
   scrollChunks, scrollStepDelayMs,
   wordCount, minDwellMs,
-  humanClickPoint, naturalRestingPoint,
+  humanClickPoint,
 } from "./human-input.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -34,6 +34,7 @@ const ENROLLMENT_HEADER_VALUE = "extension-v1";
 const TRANSPORT_LEASE_MS = 60_000;
 const AGENT_INPUT_ECHO_DELIVERY_TTL_MS = 1_000;
 const POINTER_EVENT_THROTTLE_MS = 33;
+const VIEWPORT_QUIET_MS = 80;
 const MUTATING_RPC_METHODS = new Set([
   "move",
   "click",
@@ -219,6 +220,7 @@ let localConnection = null;
 let localConnected = false;
 let attachedTabId = null;
 let attachedMainFrameId = null;
+let lastViewportChangeAt = 0;
 let lastTargetTabId = null;
 let visualEpoch = 0;
 let controlContextEpoch = 0;
@@ -505,6 +507,7 @@ async function attach(tabId) {
   }
   attachedTabId = tabId;
   attachedMainFrameId = null;
+  lastViewportChangeAt = Date.now();
   clearPointer();
   invalidateVisualState("tab-attached");
   try {
@@ -564,6 +567,16 @@ async function send(method, params = {}) {
 }
 
 async function viewport() {
+  // Chrome animates its debugger banner on attach. Measuring mid-resize gives
+  // the screenshot and subsequent input different coordinate systems.
+  const deadline = Date.now() + 500;
+  while (Date.now() < lastViewportChangeAt + VIEWPORT_QUIET_MS) {
+    if (Date.now() >= deadline) {
+      throw Object.assign(new Error("Viewport is still resizing"), { code: "STALE_OBSERVATION" });
+    }
+    await sleep(lastViewportChangeAt + VIEWPORT_QUIET_MS - Date.now());
+  }
+
   // Native screenshots include scrollbars; CSS visual viewport dimensions do not.
   const [metrics, surface] = await Promise.all([
     send("Page.getLayoutMetrics"),
@@ -1032,10 +1045,9 @@ async function snapshot(params = {}) {
   };
 }
 
-/** Move cursor along an organic Bézier curve from current pointer to target viewport coords. */
-async function humanMouseMoveTo(targetX, targetY) {
-  // Disabled artificial mouse movement per user instruction
-  return;
+/** Deliver the hover at the target without crossing unrelated controls. */
+async function humanMouseMoveTo(x, y) {
+  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none", buttons: 0 });
 }
 
 async function mouseMove(params) {
@@ -2278,6 +2290,10 @@ async function noteActiveTarget(tabId) {
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
   if (source.tabId !== attachedTabId) return;
+  if (method === "Page.frameResized") {
+    lastViewportChangeAt = Date.now();
+    return;
+  }
   if (method === "Runtime.bindingCalled" && params?.name === VISUAL_INVALIDATION_BINDING) {
     const event = parseVisualInvalidationPayload(params?.payload);
     if (consumeAgentInputEcho(event)) return;

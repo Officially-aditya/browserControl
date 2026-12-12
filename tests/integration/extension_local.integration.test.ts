@@ -46,8 +46,6 @@ describe.skipIf(!canaryConfigured)("Real Chrome extension -> local stdio MCP can
       headless: false,
       disableBackgroundNetworking: false,
       extraArgs: [
-        // Fresh macOS test profiles must not wait on the user's login keychain.
-        "--use-mock-keychain",
         "--disable-features=LocalNetworkAccessChecks,LocalNetworkAccessChecksWebSockets",
         `--disable-extensions-except=${extensionDir}`,
         `--load-extension=${extensionDir}`,
@@ -81,8 +79,13 @@ describe.skipIf(!canaryConfigured)("Real Chrome extension -> local stdio MCP can
   it("resizes and crops screenshots without changing the live viewport or scroll position", async () => {
     const initial = await client.callTool({ name: "browser_observe", arguments: {} });
     expect(initial.isError).toBeFalsy();
-    // Let Chrome's initial debugger notification finish its viewport animation.
+    // The first observation must describe the settled viewport, even on debugger attach.
     await new Promise((resolve) => setTimeout(resolve, 500));
+    const settled = await controller.session.send("Runtime.evaluate", {
+      expression: "({ viewportWidth: visualViewport.width, viewportHeight: visualViewport.height })",
+      returnByValue: true,
+    });
+    expect(JSON.parse((initial.content[0] as any).text)).toMatchObject(settled.result.value);
     const targets = await controller.connection.send("Target.getTargets");
     const worker = targets.targetInfos.find((target: any) => target.type === "service_worker" && target.url.endsWith("/service-worker.js"));
     expect(worker).toBeTruthy();

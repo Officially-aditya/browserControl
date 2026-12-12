@@ -45,7 +45,6 @@ function queueHarness(overrides = {}, realTyping = false, realClicks = false) {
     snapshot: vi.fn(async () => ({ observationId: "next", dom: "updated page" })),
     ensureAttached: vi.fn(async () => 1),
     humanTypeText: vi.fn(async () => {}),
-    humanMouseMoveTo: vi.fn(async () => {}),
     dispatchClick: vi.fn(async (x, y) => ({ x, y })),
     RANDOMIZED_CLICK_POINT_SCRIPT: clickPointScript,
     humanClickPoint,
@@ -71,6 +70,7 @@ function queueHarness(overrides = {}, realTyping = false, realClicks = false) {
   const run = new Function(
     ...Object.keys(dependencies),
     functionSource("normalizedPointToSource") +
+      functionSource("humanMouseMoveTo") +
       (realTyping ? functionSource("typeElement") : "") +
       (realClicks ? functionSource("dispatchClick") + functionSource("mouseClick") + functionSource("clickElement") : "") +
       functionSource("executeActionQueue") +
@@ -163,14 +163,14 @@ describe("randomized clicks", () => {
     }, false, true);
     await h.element({ selector: "#tiny" });
     const events = h.send.mock.calls.filter(([method]) => method === "Input.dispatchMouseEvent");
-    expect(events).toHaveLength(2);
+    expect(events.map(([, p]) => p.type)).toEqual(["mouseMoved", "mousePressed", "mouseReleased"]);
     for (const [, event] of events) {
       expect(event.x).toBeGreaterThan(10.3);
       expect(event.x).toBeLessThan(11.3);
       expect(event.y).toBeGreaterThan(20.6);
       expect(event.y).toBeLessThan(21.35);
     }
-    const release = events[1][1];
+    const release = events[2][1];
     expect(h.setPointerFromViewport).toHaveBeenCalledWith(release.x, release.y, 1400, 800, "agent");
   });
 
@@ -260,6 +260,20 @@ describe("extension action queue", () => {
       expression: '(focus)(null, null, "Email")',
     }));
     expect(h.humanTypeText).toHaveBeenCalledWith("ada@example.com");
+  });
+
+  it("moves the real pointer once per queued coordinate or element hover", async () => {
+    const h = queueHarness();
+    const result = await h.run({
+      observationId: "obs-1",
+      queue: [{ type: "move", x: 0, y: 500 }, { type: "move", target: { ref: 2 } }],
+      waitForIdle: false,
+    });
+    expect(result.success).toBe(true);
+    expect(h.send.mock.calls).toEqual([
+      ["Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 400, button: "none", buttons: 0 }],
+      ["Input.dispatchMouseEvent", { type: "mouseMoved", x: 100, y: 100, button: "none", buttons: 0 }],
+    ]);
   });
 
   it("maps queued scroll positions from normalized coordinates and updates the pointer", async () => {

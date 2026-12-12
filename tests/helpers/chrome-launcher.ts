@@ -46,6 +46,9 @@ export async function launchRealChrome(options: {
     ...(headless ? ["--headless=new"] : []),
     "--no-first-run",
     "--no-default-browser-check",
+    // Keep test pixels independent of the host display and avoid macOS keychain prompts.
+    "--force-color-profile=srgb",
+    ...(process.platform === "darwin" ? ["--use-mock-keychain"] : []),
     ...(disableBackgroundNetworking ? ["--disable-background-networking"] : []),
     ...(ciSandboxWorkaround ? ["--no-sandbox", "--disable-dev-shm-usage"] : []),
     "--disable-sync",

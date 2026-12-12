@@ -352,32 +352,21 @@ describe("canonical browserControl tools", () => {
     expect(JSON.parse(advanceRes.content[0].text).dom).toBe("new page");
   });
 
-  it("auto-retries browser_click on STALE_OBSERVATION by taking a fresh snapshot", async () => {
-    let callCount = 0;
+  it("rejects a stale click without replaying its coordinates against a different observation", async () => {
     const route = fakeRoute((method, params) => {
-      if (method === "click") {
-        callCount++;
-        if (callCount === 1) {
-          const err: any = new Error("STALE_OBSERVATION");
-          err.code = "STALE_OBSERVATION";
-          throw err;
-        }
-        return { success: true, observationId: params.observationId };
+      if (method === "snapshot") return { observationId: "obs-fresh" };
+      if (params.observationId === "obs-stale") {
+        throw Object.assign(new Error("Observation expired"), { code: "STALE_OBSERVATION" });
       }
-      if (method === "snapshot") {
-        return { observationId: "obs-fresh", visualEpoch: 5 };
-      }
-      throw new Error(`Unexpected method ${method}`);
+      return { success: true };
     });
+    const args = { observationId: "obs-stale", x: 100, y: 100 };
 
-    const res = await handleBrowserToolCall(route, "client-a", "browser_click", {
-      observationId: "obs-stale",
-      x: 100,
-      y: 100,
-    });
+    const res = await handleBrowserToolCall(route, "client-a", "browser_click", args);
 
-    expect(res.isError).toBeUndefined();
-    expect(callCount).toBe(2);
-    expect(JSON.parse(res.content[0].text).observationId).toBe("obs-fresh");
+    expect(res.isError).toBe(true);
+    expect(JSON.parse(res.content[0].text).errorCode).toBe("STALE_OBSERVATION");
+    expect(args.observationId).toBe("obs-stale");
+    expect(route.bridge.call).toHaveBeenCalledExactlyOnceWith("click", args);
   });
 });
