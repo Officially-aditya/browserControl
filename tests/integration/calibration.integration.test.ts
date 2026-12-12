@@ -53,16 +53,22 @@ describe("Live Chrome Coordinate Calibration & Real Pixel Precision", () => {
         expect(Math.abs(roundtripImg.x - testImgPt.x)).toBeLessThanOrEqual(0.05);
         expect(Math.abs(roundtripImg.y - testImgPt.y)).toBeLessThanOrEqual(0.05);
 
-        // 3. Targets: Corners, Center, and Arbitrary coordinates (in CSS pixels)
+        // Browser UI can take up different parts of a 1280x800 window.
+        const { result } = await controller.session.send<{ result: { value: [number, number] } }>("Runtime.evaluate", {
+          expression: "[innerWidth, innerHeight]",
+          returnByValue: true,
+        });
+        const [width, height] = result.value;
+        expect([obs.viewportWidth, obs.viewportHeight]).toEqual([width, height]);
         const targetsToTest = [
           { name: "Top-Left Corner", x: 15, y: 15 },
-          { name: "Top-Right Corner", x: 1250, y: 15 },
-          { name: "Center", x: 640, y: 380 },
-          { name: "Bottom-Left Corner", x: 15, y: 700 },
-          { name: "Bottom-Right Corner", x: 1250, y: 700 },
+          { name: "Top-Right Corner", x: width - 15, y: 15 },
+          { name: "Center", x: width / 2, y: height / 2 },
+          { name: "Bottom-Left Corner", x: 15, y: height - 15 },
+          { name: "Bottom-Right Corner", x: width - 15, y: height - 15 },
           { name: "Arbitrary Point 1", x: 235, y: 184 },
           { name: "Arbitrary Point 2", x: 890, y: 512 },
-          { name: "Arbitrary Point 3", x: 1045, y: 640 },
+          { name: "Arbitrary Point 3", x: 1045, y: height - 57 },
         ];
 
         for (const target of targetsToTest) {
@@ -252,4 +258,3 @@ describe("Live Chrome Coordinate Calibration & Real Pixel Precision", () => {
     }
   });
 });
-

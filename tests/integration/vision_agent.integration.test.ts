@@ -66,6 +66,18 @@ describe("Live Chrome Vision Runtime Integration Suite", () => {
     return res.result.value;
   }
 
+  // Derive the scripted model's 0–1000 coordinates independently of the frame mapper.
+  // Chrome's window size includes browser UI, so the content height varies by build.
+  function fixturePoints(id: string, fractions: number[]) {
+    return evaluateInPage<Array<{ x: number; y: number }>>(`(() => {
+      const r = document.getElementById(${JSON.stringify(id)}).getBoundingClientRect();
+      return ${JSON.stringify(fractions)}.map(fraction => ({
+        x: Math.round(1000 * (r.left + r.width * fraction) / innerWidth),
+        y: Math.round(1000 * (r.top + r.height / 2) / innerHeight),
+      }));
+    })()`);
+  }
+
   // ===========================================================================
   // Case 1: Overview -> Normalized Button Click -> Success
   // ===========================================================================
@@ -192,11 +204,11 @@ describe("Live Chrome Vision Runtime Integration Suite", () => {
     await controller.navigationController.navigate(`${server.url}/interactive.html`);
     await new Promise((r) => setTimeout(r, 200));
 
-    // Input B field at Card 3: normalized (623, 233)
+    const [input] = await fixturePoints("input-b", [0.5]);
     const model = new ScriptedVisionModel([
       {
         type: "computer_action",
-        action: { type: "click", x: 623, y: 233, button: "left" },
+        action: { type: "click", ...input, button: "left" },
         certainty: "certain",
         intent: "focus input b",
       },
@@ -232,18 +244,11 @@ describe("Live Chrome Vision Runtime Integration Suite", () => {
     await controller.navigationController.navigate(`${server.url}/interactive.html`);
     await new Promise((r) => setTimeout(r, 200));
 
-    // Slider track at Card 2: drag from normalized (273, 368) to (469, 368)
+    const path = await fixturePoints("drag-slider", [0.03, 0.5, 0.92]);
     const model = new ScriptedVisionModel([
       {
         type: "computer_action",
-        action: {
-          type: "drag",
-          path: [
-            { x: 273, y: 368 },
-            { x: 375, y: 368 },
-            { x: 469, y: 368 },
-          ],
-        },
+        action: { type: "drag", path },
         certainty: "certain",
         intent: "drag slider to increase value",
       },
@@ -262,7 +267,7 @@ describe("Live Chrome Vision Runtime Integration Suite", () => {
 
     expect(result.success).toBe(true);
     const sliderVal = await evaluateInPage<number>("Number(document.getElementById('drag-slider').value)");
-    expect(sliderVal).toBeGreaterThan(0);
+    expect(sliderVal).toBeGreaterThan(80);
   }, 20000);
 
   // ===========================================================================
