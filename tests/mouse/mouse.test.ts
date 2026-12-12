@@ -55,6 +55,66 @@ describe("Mouse & Drag Controllers with InputStateManager", () => {
     expect(mouse.position).toEqual({ x: 350, y: 200 });
   });
 
+  it("does not press the button if a click is cancelled on arrival", async () => {
+    const abort = new AbortController();
+    const send = vi.fn(async () => { abort.abort(); });
+    const inputState = new InputStateManager();
+    const mouse = new MouseController({ send } as any, inputState);
+
+    await expect(mouse.click(350, 200, "left", 0, abort.signal)).rejects.toThrow("ACTION_CANCELLED");
+
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith("Input.dispatchMouseEvent", expect.objectContaining({
+      type: "mouseMoved", x: 350, y: 200, buttons: 0,
+    }));
+    expect(inputState.buttonsBitmask).toBe(0);
+  });
+
+  it("releases only the clicked button if cancelled during the press", async () => {
+    const abort = new AbortController();
+    const send = vi.fn(async (_method, params) => {
+      if (params.type === "mousePressed") abort.abort();
+    });
+    const inputState = new InputStateManager();
+    inputState.setMouseDown("right");
+    const mouse = new MouseController({ send } as any, inputState);
+
+    await expect(mouse.click(1, 1, "left", 0, abort.signal)).rejects.toThrow("ACTION_CANCELLED");
+
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send).toHaveBeenLastCalledWith("Input.dispatchMouseEvent", expect.objectContaining({
+      type: "mouseReleased", button: "left", buttons: 2,
+    }));
+    expect(inputState.buttonsBitmask).toBe(2);
+  });
+
+  it("does not carry a failed press into the next move", async () => {
+    const send = vi.fn().mockResolvedValue({}).mockResolvedValueOnce({}).mockRejectedValueOnce(new Error("press failed"));
+    const mouse = new MouseController({ send } as any, new InputStateManager());
+
+    await expect(mouse.click(1, 1)).rejects.toThrow("press failed");
+    await mouse.move(100, 100);
+
+    expect(send).toHaveBeenLastCalledWith("Input.dispatchMouseEvent", expect.objectContaining({
+      type: "mouseMoved", buttons: 0,
+    }));
+  });
+
+  it("lets reset release a button when Chrome rejects the first release", async () => {
+    const send = vi.fn().mockResolvedValue({}).mockResolvedValueOnce({}).mockRejectedValueOnce(new Error("release failed"));
+    const inputState = new InputStateManager();
+    const mouse = new MouseController({ send } as any, inputState);
+
+    await mouse.down(10, 20);
+    await expect(mouse.up(10, 20)).rejects.toThrow("release failed");
+    await mouse.reset();
+
+    expect(send).toHaveBeenLastCalledWith("Input.dispatchMouseEvent", expect.objectContaining({
+      type: "mouseReleased", button: "left", buttons: 0,
+    }));
+    expect(inputState.buttonsBitmask).toBe(0);
+  });
+
   it("should preserve pressed buttons in InputState during down -> move -> up sequence", async () => {
     const sentMessages: Array<{ method: string; params: any }> = [];
     const mockSession = {
@@ -243,4 +303,3 @@ describe("Mouse & Drag Controllers with InputStateManager", () => {
     expect(releasedKeys).toContain("a");
   });
 });
-

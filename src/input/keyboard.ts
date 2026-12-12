@@ -208,62 +208,51 @@ export class KeyboardController {
       for (const key of keys) {
         await this.keyDown(key, signal);
         await new Promise((r) => setTimeout(r, 20));
-        await this.keyUp(key, signal);
+        await this.keyUp(key);
+        if (signal?.aborted) throw new Error("ACTION_CANCELLED");
       }
       return;
     }
 
-    // Preserve the modifier the caller explicitly requested. Browser-control
-    // callers already express platform intent via Meta/Cmd vs Control/Ctrl;
-    // silently remapping Meta to Control on non-macOS breaks remote sessions
-    // when the controlled browser's platform differs from the Node host.
-    const hasCommandModifier = (effectiveModifiers & (MODIFIERS.Meta | MODIFIERS.Control)) !== 0;
-    const hasShift = (effectiveModifiers & MODIFIERS.Shift) !== 0;
-
     for (const key of nonModifierKeys) {
-      if (signal?.aborted) throw new Error("ACTION_CANCELLED");
-
-      const def = this.getKeyDefinition(key);
-      const commands = this.getEditingCommands(def.key, hasCommandModifier, hasShift);
-
-      const keyParams: any = {
-        type: "rawKeyDown",
-        modifiers: effectiveModifiers,
-        key: def.key,
-        code: def.code,
-        windowsVirtualKeyCode: def.windowsVirtualKeyCode,
-        text: def.text,
-        unmodifiedText: def.text,
-      };
-
-      if (commands.length > 0) {
-        keyParams.commands = commands;
-      }
-
-      await this.session.send("Input.dispatchKeyEvent", keyParams);
-
-      if (def.text && !hasCommandModifier) {
-        await this.session.send("Input.dispatchKeyEvent", {
-          type: "char",
-          modifiers: effectiveModifiers,
-          key: def.key,
-          code: def.code,
-          text: def.text,
-          unmodifiedText: def.text,
-        });
-      }
-
-      await new Promise((r) => setTimeout(r, 25));
-      if (signal?.aborted) throw new Error("ACTION_CANCELLED");
-
-      await this.session.send("Input.dispatchKeyEvent", {
-        type: "keyUp",
-        modifiers: effectiveModifiers,
-        key: def.key,
-        code: def.code,
-        windowsVirtualKeyCode: def.windowsVirtualKeyCode,
-      });
+      await this.dispatchKeystroke(this.getKeyDefinition(key), effectiveModifiers, "keypress", signal);
     }
+  }
+
+  private async dispatchKeystroke(
+    def: KeyDefinition,
+    modifiers: number,
+    mode: "keypress" | "key_events" | "auto",
+    signal?: AbortSignal
+  ): Promise<void> {
+    if (signal?.aborted) throw new Error("ACTION_CANCELLED");
+    const { key, code, windowsVirtualKeyCode, text } = def;
+    const keyParams = { key, code, windowsVirtualKeyCode, modifiers };
+    // Honor the caller's Meta/Ctrl choice even when Chrome runs on a different OS.
+    const shortcut = mode === "keypress" && (modifiers & (MODIFIERS.Meta | MODIFIERS.Control)) !== 0;
+    const commands = this.getEditingCommands(key, shortcut, (modifiers & MODIFIERS.Shift) !== 0);
+
+    await this.session.send("Input.dispatchKeyEvent", {
+      type: "rawKeyDown", ...keyParams, text, unmodifiedText: text,
+      ...(commands.length ? { commands } : {}),
+    });
+    try {
+      if (signal?.aborted) throw new Error("ACTION_CANCELLED");
+      if (text && !shortcut) {
+        if (mode === "auto") {
+          await this.session.send("Input.insertText", { text });
+        } else {
+          await this.session.send("Input.dispatchKeyEvent", {
+            type: "char", key, code, modifiers, text, unmodifiedText: text,
+          });
+        }
+      }
+      const holdMs = mode === "keypress" ? 25 : Math.floor(30 + Math.random() * (mode === "key_events" ? 35 : 30));
+      await new Promise((r) => setTimeout(r, holdMs));
+    } finally {
+      await this.session.send("Input.dispatchKeyEvent", { type: "keyUp", ...keyParams });
+    }
+    if (signal?.aborted) throw new Error("ACTION_CANCELLED");
   }
 
   public async type(text: string, method: TypingMethod = "auto", signal?: AbortSignal): Promise<void> {
@@ -276,117 +265,16 @@ export class KeyboardController {
     }
 
     const chars = Array.from(text);
-
-    if (method === "key_events") {
-      for (const char of chars) {
-        if (signal?.aborted) throw new Error("ACTION_CANCELLED");
-
-        if (char === "\n") {
-          await this.keypress(["Enter"], signal);
-        } else if (char === "\t") {
-          await this.keypress(["Tab"], signal);
-        } else {
-          const def = this.getKeyDefinition(char);
-          const isUpperCase = char >= "A" && char <= "Z";
-          const charModifiers = isUpperCase ? (this.inputState.modifierBitmask | MODIFIERS.Shift) : this.inputState.modifierBitmask;
-
-          await this.session.send("Input.dispatchKeyEvent", {
-            type: "rawKeyDown",
-            modifiers: charModifiers,
-            key: def.key,
-            code: def.code,
-            windowsVirtualKeyCode: def.windowsVirtualKeyCode,
-            text: char,
-            unmodifiedText: char,
-          });
-
-          await this.session.send("Input.dispatchKeyEvent", {
-            type: "char",
-            modifiers: charModifiers,
-            key: def.key,
-            code: def.code,
-            text: char,
-            unmodifiedText: char,
-          });
-
-          await this.session.send("Input.dispatchKeyEvent", {
-            type: "rawKeyDown",
-            modifiers: charModifiers,
-            key: def.key,
-            code: def.code,
-            windowsVirtualKeyCode: def.windowsVirtualKeyCode,
-            text: char,
-            unmodifiedText: char,
-          });
-
-          await this.session.send("Input.dispatchKeyEvent", {
-            type: "char",
-            modifiers: charModifiers,
-            key: def.key,
-            code: def.code,
-            text: char,
-            unmodifiedText: char,
-          });
-
-          // Realistic key hold duration (30-65ms)
-          await new Promise((r) => setTimeout(r, Math.floor(30 + Math.random() * 35)));
-
-          await this.session.send("Input.dispatchKeyEvent", {
-            type: "keyUp",
-            modifiers: charModifiers,
-            key: def.key,
-            code: def.code,
-            windowsVirtualKeyCode: def.windowsVirtualKeyCode,
-          });
-        }
-
-        if (chars.length > 1) {
-          // Human inter-key flight time (60-140ms with jitter)
-          const flightTime = Math.floor(65 + Math.random() * 75);
-          await new Promise((r) => setTimeout(r, flightTime));
-        }
-      }
-      return;
-    }
-
-    for (const char of chars) {
-      if (signal?.aborted) throw new Error("ACTION_CANCELLED");
-
-      if (char === "\n") {
-        await this.keypress(["Enter"], signal);
-      } else if (char === "\t") {
-        await this.keypress(["Tab"], signal);
+    for (const [index, char] of chars.entries()) {
+      if (char === "\n" || char === "\t") {
+        await this.keypress([char === "\n" ? "Enter" : "Tab"], signal);
       } else {
-        const def = this.getKeyDefinition(char);
         const isUpperCase = char >= "A" && char <= "Z";
-        const charModifiers = isUpperCase ? (this.inputState.modifierBitmask | MODIFIERS.Shift) : this.inputState.modifierBitmask;
-
-        await this.session.send("Input.dispatchKeyEvent", {
-          type: "rawKeyDown",
-          modifiers: charModifiers,
-          key: def.key,
-          code: def.code,
-          windowsVirtualKeyCode: def.windowsVirtualKeyCode,
-          text: char,
-          unmodifiedText: char,
-        });
-
-        await this.session.send("Input.insertText", { text: char });
-
-        // Realistic key hold duration (30-60ms)
-        await new Promise((r) => setTimeout(r, Math.floor(30 + Math.random() * 30)));
-
-        await this.session.send("Input.dispatchKeyEvent", {
-          type: "keyUp",
-          modifiers: charModifiers,
-          key: def.key,
-          code: def.code,
-          windowsVirtualKeyCode: def.windowsVirtualKeyCode,
-        });
+        const modifiers = this.inputState.getEffectiveModifiers(isUpperCase ? MODIFIERS.Shift : 0);
+        await this.dispatchKeystroke(this.getKeyDefinition(char), modifiers, method, signal);
       }
 
-      if (chars.length > 1) {
-        // Human inter-key flight time (60-140ms with jitter)
+      if (index < chars.length - 1) {
         const flightTime = Math.floor(65 + Math.random() * 75);
         await new Promise((r) => setTimeout(r, flightTime));
       }

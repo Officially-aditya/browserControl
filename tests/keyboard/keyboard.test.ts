@@ -68,10 +68,41 @@ describe("Keyboard Controller with InputStateManager", () => {
     await keyboard.type("Hi", "key_events");
 
     expect(sentMessages.length).toBe(6);
+    expect(sentMessages.map(({ params }) => params.type)).toEqual([
+      "rawKeyDown", "char", "keyUp", "rawKeyDown", "char", "keyUp",
+    ]);
     expect(sentMessages[0].params.text).toBe("H");
     expect(sentMessages[0].params.modifiers).toBe(MODIFIERS.Shift);
     expect(sentMessages[3].params.text).toBe("i");
     expect(sentMessages[3].params.modifiers).toBe(0);
+  });
+
+  it.each(["auto", "key_events"] as const)("releases the key and stops on failed %s input", async (method) => {
+    const send = vi.fn().mockResolvedValue({}).mockResolvedValueOnce({}).mockRejectedValueOnce(new Error("input failed"));
+    const inputState = new InputStateManager();
+    inputState.setKeyDown("Shift");
+    const keyboard = new KeyboardController({ send } as any, inputState);
+
+    await expect(keyboard.type("ab", method)).rejects.toThrow("input failed");
+
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send).toHaveBeenLastCalledWith("Input.dispatchKeyEvent", expect.objectContaining({
+      type: "keyUp", key: "a", modifiers: MODIFIERS.Shift,
+    }));
+    expect(inputState.modifierBitmask).toBe(MODIFIERS.Shift);
+  });
+
+  it.each([["a", "a"], ["Enter", "\n"], ["Tab", "\t"]])("releases %s without typing if cancelled during key-down", async (key, char) => {
+    const abort = new AbortController();
+    const send = vi.fn(async () => { abort.abort(); });
+    const keyboard = new KeyboardController({ send } as any, new InputStateManager());
+
+    await expect(keyboard.type(char, "key_events", abort.signal)).rejects.toThrow("ACTION_CANCELLED");
+
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenLastCalledWith("Input.dispatchKeyEvent", expect.objectContaining({
+      type: "keyUp", key,
+    }));
   });
 
   it("should reset held keys without erasing held mouse state", async () => {

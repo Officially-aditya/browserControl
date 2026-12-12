@@ -56,6 +56,27 @@ describe("Live Chrome Granular Input Verification", () => {
     expect(state.result.value.clicks).toBe(1);
   });
 
+  it("clicks the target without hovering over an intervening menu", async () => {
+    await controller.mouse.move(50, 50);
+    await controller.session.send("Runtime.evaluate", {
+      expression: `(() => {
+        const menu = document.getElementById("hover-menu-btn");
+        menu.style.cssText = "position: fixed; left: 250px; top: 0; width: 300px; height: 100px";
+        menu.onmouseenter = () => { window.__STATE__.menuEntered = true; };
+        const button = document.getElementById("test-btn");
+        button.style.cssText = "position: fixed; left: 700px; top: 0; width: 100px; height: 100px";
+      })()`,
+    });
+
+    await controller.mouse.click(750, 50);
+
+    const { result } = await controller.session.send("Runtime.evaluate", {
+      expression: "({ entered: !!window.__STATE__.menuEntered, clicks: window.__STATE__.clicks })",
+      returnByValue: true,
+    });
+    expect(result.value).toEqual({ entered: false, clicks: 1 });
+  });
+
   it("2. right click", async () => {
     const obs = await controller.observe();
     const btnPos = await controller.session.send<{ result: { value: { x: number; y: number } } }>(
@@ -472,5 +493,24 @@ describe("Live Chrome Granular Input Verification", () => {
     });
     expect(val.result.value).toBe(unicodeString);
   });
-});
 
+  it("types each character exactly once across consecutive key_events actions", async () => {
+    await controller.session.send("Runtime.evaluate", {
+      expression: "document.getElementById('input-b').focus()",
+    });
+
+    for (const text of ["Hi", "🚀🚀"]) {
+      const result = await controller.executeComputerAction({ type: "type", method: "key_events", text });
+      expect(result.success).toBe(true);
+    }
+
+    const { result } = await controller.session.send<{ result: { value: { text: string; keydowns: number } } }>(
+      "Runtime.evaluate",
+      {
+        expression: "({ text: document.getElementById('input-b').value, keydowns: window.__STATE__.lastKeys.length })",
+        returnByValue: true,
+      }
+    );
+    expect(result.value).toEqual({ text: "Hi🚀🚀", keydowns: 4 });
+  });
+});
