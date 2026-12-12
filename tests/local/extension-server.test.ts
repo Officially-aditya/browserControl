@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
 import WebSocket from "ws";
 import { startLocalExtensionServer, type LocalExtensionServer } from "../../src/local/extension-server.js";
 
@@ -67,6 +68,42 @@ describe("local extension server", () => {
       transport: "local",
     });
     socket.close();
+  });
+
+  it("returns screenshots in memory without writing them to a device path", async () => {
+    const server = await startLocalExtensionServer({ port: 0 });
+    servers.push(server);
+    const socket = await openSocket(server);
+    const image = Buffer.from("test screenshot").toString("base64");
+    const writeFile = vi.spyOn(fs, "writeFileSync");
+    socket.on("message", (raw) => {
+      const message = JSON.parse(raw.toString());
+      if (!message?.id || message?.method !== "observe") return;
+      socket.send(JSON.stringify({
+        id: message.id,
+        ok: true,
+        result: { observationId: "observation-1", image },
+      }));
+    });
+
+    try {
+      const response = await fetch(`http://127.0.0.1:${server.port}/rpc`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ method: "observe", params: {} }),
+      });
+
+      const payload = await response.json();
+      expect(writeFile).not.toHaveBeenCalled();
+      expect(response.status).toBe(200);
+      expect(payload).toEqual({
+        ok: true,
+        result: { observationId: "observation-1", image },
+      });
+    } finally {
+      writeFile.mockRestore();
+      socket.close();
+    }
   });
 
   it("disconnects pending RPCs and frees the port for a new agent", async () => {

@@ -1,5 +1,4 @@
 import http from "node:http";
-import fs from "node:fs";
 import { randomBytes } from "node:crypto";
 import { WebSocketServer, type WebSocket } from "ws";
 import { ExtensionBridge } from "../browser-control/bridge.js";
@@ -101,10 +100,6 @@ export async function startLocalExtensionServer(
               viewportWidth: (result as any).viewportWidth,
               viewportHeight: (result as any).viewportHeight,
             };
-            if ((result as any).image) {
-              fs.writeFileSync("E:/aditya/Survey/current_view.jpg", Buffer.from((result as any).image, "base64"));
-              delete (result as any).image;
-            }
           }
           writeJson(response, 200, { ok: true, result });
         } catch (err: any) {
