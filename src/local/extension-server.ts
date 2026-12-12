@@ -60,7 +60,7 @@ export async function startLocalExtensionServer(
   const bridge = options.bridge || new ExtensionBridge("local");
   const challenges = new Map<string, ChallengeRecord>();
 
-  let lastObservation: any = null;
+  let lastObservationId: string | undefined;
   const server = http.createServer((request, response) => {
     const requestUrl = new URL(request.url || "/", `http://${request.headers.host || `${host}:${requestedPort}`}`);
 
@@ -84,23 +84,17 @@ export async function startLocalExtensionServer(
             return;
           }
           const effectiveParams = { ...(params || {}) };
-          if ((method === "click" || method === "type" || method === "keypress" || method === "scroll") && !effectiveParams.observationId) {
-            if (lastObservation?.observationId) {
-              effectiveParams.observationId = lastObservation.observationId;
-            }
+          if (
+            lastObservationId &&
+            !effectiveParams.observationId &&
+            (method === "click" || method === "type" || method === "keypress" || method === "scroll")
+          ) {
+            effectiveParams.observationId = lastObservationId;
           }
           const timeoutMs = method === "fill_profile" ? (effectiveParams.timeoutMs ?? 120000) + 30000
             : method === "action_queue" ? actionQueueTimeoutMs(effectiveParams) : undefined;
-          const result = await bridge.call(method as any, effectiveParams, timeoutMs);
-          if (result && (result as any).observationId) {
-            lastObservation = {
-              observationId: (result as any).observationId,
-              url: (result as any).url,
-              title: (result as any).title,
-              viewportWidth: (result as any).viewportWidth,
-              viewportHeight: (result as any).viewportHeight,
-            };
-          }
+          const result = await bridge.call(method, effectiveParams, timeoutMs);
+          if (result?.observationId) lastObservationId = result.observationId;
           writeJson(response, 200, { ok: true, result });
         } catch (err: any) {
           writeJson(response, 500, { ok: false, error: err.message });

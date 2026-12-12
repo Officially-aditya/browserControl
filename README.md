@@ -235,6 +235,7 @@ To switch local agents, open the extension popup and click **Disconnect agent** 
 In local mode:
 
 - browser screenshots and browser RPCs do not pass through the hosted browserControl relay
+- the local bridge returns screenshots in memory without saving files or creating directories
 - no browserControl OAuth flow is needed
 - no Chrome remote-debugging port is required for the normal path
 - the extension keeps the same Pause, tab-selection, stale-observation, and URL-safety behavior as remote mode
@@ -620,6 +621,8 @@ Start the interactive direct-CDP CLI:
 ```bash
 npm run cli
 ```
+
+In the CLI, `observe` reports the capture details. Use `observe <filepath>` to save the screenshot to a file you choose.
 
 The older direct-CDP MCP entry points remain available:
 

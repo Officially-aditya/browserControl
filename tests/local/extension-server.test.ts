@@ -1,11 +1,30 @@
 import { spawn } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import fs from "node:fs";
 import WebSocket from "ws";
 import { startLocalExtensionServer, type LocalExtensionServer } from "../../src/local/extension-server.js";
 
 const EXTENSION_ID = "abcdefghijklmnopabcdefghijklmnop";
 const ORIGIN = `chrome-extension://${EXTENSION_ID}`;
+
+// Intercept every destination, including absolute drive paths on Windows. A
+// successful stub also exposes any response mutation that follows a write.
+const disk = vi.hoisted(() => {
+  const write = vi.fn();
+  const promises = { writeFile: write, mkdir: write };
+  const fs = { ...promises, writeFileSync: write, mkdirSync: write, createWriteStream: write, promises };
+  return { write, fs, promises };
+});
+vi.mock("node:fs", () => ({ ...disk.fs, default: disk.fs }));
+vi.mock("node:fs/promises", () => ({ ...disk.promises, default: disk.promises }));
+
+async function postRpc(server: LocalExtensionServer, method: string, params: Record<string, unknown> = {}) {
+  const response = await fetch(`http://127.0.0.1:${server.port}/rpc`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ method, params }),
+  });
+  return { status: response.status, body: await response.json() };
+}
 
 async function openSocket(server: Pick<LocalExtensionServer, "port">): Promise<WebSocket> {
   const handshake = await fetch(`http://127.0.0.1:${server.port}/handshake`, {
@@ -34,6 +53,7 @@ describe("local extension server", () => {
 
   afterEach(async () => {
     await Promise.all(servers.splice(0).map((server) => server.close()));
+    disk.write.mockReset();
   });
 
   it("binds only to loopback", async () => {
@@ -75,35 +95,64 @@ describe("local extension server", () => {
     servers.push(server);
     const socket = await openSocket(server);
     const image = Buffer.from("test screenshot").toString("base64");
-    const writeFile = vi.spyOn(fs, "writeFileSync");
+    const overview = { observationId: "observation-1", image };
+    const crop = {
+      observationId: "crop", sourceObservationId: overview.observationId, kind: "region",
+      image: "iVBORw0KGgo=", mimeType: "image/png",
+    };
+    const next = { observationId: "observation-2", image: "/9j/AAH/2Q==", mimeType: "image/jpeg" };
+    const region = { observationId: overview.observationId, x: 0, y: 0, width: 500, height: 500 };
+    for (const { method, params, result } of [
+      { method: "observe", params: {}, result: overview },
+      { method: "inspect_region", params: region, result: crop },
+      { method: "observe", params: {}, result: next },
+    ]) {
+      socket.once("message", (raw) => {
+        const message = JSON.parse(raw.toString());
+        if (!message?.id || message.method !== method) return;
+        socket.send(JSON.stringify({ id: message.id, ok: true, result }));
+      });
+      expect.soft(await postRpc(server, method, params)).toEqual({ status: 200, body: { ok: true, result } });
+    }
+    expect(disk.write).not.toHaveBeenCalled();
+    socket.close();
+  });
+
+  it("keeps the image and targets on OCR failure and recovers after a failed capture without disk access", async () => {
+    const server = await startLocalExtensionServer({ port: 0 });
+    servers.push(server);
+    const socket = await openSocket(server);
+    disk.write.mockImplementation(() => { throw new Error("Read-only filesystem"); });
+    const observation = {
+      observationId: "original", image: "/9j/2Q==", mimeType: "image/jpeg",
+      targets: [{ text: "Continue" }], ocr: { status: "error", message: "Local OCR timed out", lines: [] },
+    };
+    const recovered = { observationId: "recovered", image: "UklGRg==", mimeType: "image/webp" };
     socket.on("message", (raw) => {
-      const message = JSON.parse(raw.toString());
-      if (!message?.id || message?.method !== "observe") return;
-      socket.send(JSON.stringify({
-        id: message.id,
-        ok: true,
-        result: { observationId: "observation-1", image },
-      }));
+      const { id, method, params } = JSON.parse(raw.toString());
+      if (!id) return;
+      if (method === "inspect_region") {
+        socket.send(JSON.stringify({ id, ok: false, error: { message: "Capture failed" } }));
+        return;
+      }
+      const result = method === "click" ? { usedId: params.observationId } : params.ocr ? observation : recovered;
+      socket.send(JSON.stringify({ id, ok: true, result }));
     });
 
-    try {
-      const response = await fetch(`http://127.0.0.1:${server.port}/rpc`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ method: "observe", params: {} }),
-      });
-
-      const payload = await response.json();
-      expect(writeFile).not.toHaveBeenCalled();
-      expect(response.status).toBe(200);
-      expect(payload).toEqual({
-        ok: true,
-        result: { observationId: "observation-1", image },
-      });
-    } finally {
-      writeFile.mockRestore();
-      socket.close();
-    }
+    expect.soft(await postRpc(server, "observe", { ocr: true }))
+      .toEqual({ status: 200, body: { ok: true, result: observation } });
+    expect(await postRpc(server, "inspect_region", { observationId: "original" }))
+      .toEqual({ status: 500, body: { ok: false, error: "Capture failed" } });
+    expect(await postRpc(server, "click", { x: 1, y: 2 }))
+      .toEqual({ status: 200, body: { ok: true, result: { usedId: "original" } } });
+    expect.soft(await postRpc(server, "observe", { format: "webp" }))
+      .toEqual({ status: 200, body: { ok: true, result: recovered } });
+    expect(await postRpc(server, "click", { x: 1, y: 2, observationId: "original" }))
+      .toEqual({ status: 200, body: { ok: true, result: { usedId: "original" } } });
+    expect(await postRpc(server, "click", { x: 1, y: 2 }))
+      .toEqual({ status: 200, body: { ok: true, result: { usedId: "recovered" } } });
+    expect(disk.write).not.toHaveBeenCalled();
+    socket.close();
   });
 
   it("disconnects pending RPCs and frees the port for a new agent", async () => {
