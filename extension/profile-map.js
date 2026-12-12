@@ -73,18 +73,26 @@ export function readProfileControls() {
     return id;
   };
   const clean = value => String(value || '').replace(/\s+/g, ' ').trim().slice(0, 500);
+  const labelText = label => {
+    if (!label.querySelector('select, textarea')) return label.textContent;
+    // Wrapped controls contribute their options/default value to textContent.
+    const copy = label.cloneNode(true);
+    copy.querySelectorAll('select, textarea').forEach(control => control.remove());
+    return copy.textContent;
+  };
   const accessibleName = node => {
     if (!node) return '';
     const labelledBy = (node.getAttribute('aria-labelledby') || '').split(/\s+/)
       .map(id => document.getElementById(id)?.textContent || '').join(' ');
-    return clean(labelledBy || node.getAttribute('aria-label') || Array.from(node.labels || []).map(l => l.textContent).join(' '));
+    return clean(labelledBy || node.getAttribute('aria-label') || Array.from(node.labels || [], labelText).join(' '));
   };
   const groupFor = node => {
     let group = null, context = '';
     for (let parent = node.parentElement, depth = 0; parent && parent !== document.body && depth < 6; parent = parent.parentElement, depth++) {
       const explicit = parent.matches('fieldset, [role="radiogroup"], [role="group"], [data-question], .question, .form-group');
       const heading = parent.querySelector(':scope > legend, :scope > label, :scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6, :scope > p, :scope > .question-text, :scope > .question-title');
-      let name = accessibleName(parent) || clean(heading?.textContent);
+      // A label associated with one field is not a heading for the entire form.
+      let name = accessibleName(parent) || (heading?.control ? '' : clean(heading?.textContent));
       if (!name && explicit) {
         const sibling = parent.firstElementChild;
         if (sibling && !sibling.matches('input, select, textarea, button')
@@ -164,6 +172,7 @@ export function profileTarget(token, focus = false) {
   }
   const r = target.getBoundingClientRect();
   return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height,
+    useTypeAhead: el.tagName === 'SELECT' && el.size <= 1 && navigator.platform.startsWith('Mac'),
     dateOrder: el.type === 'date' ? new Intl.DateTimeFormat(navigator.language)
       .formatToParts(new Date(2001, 10, 22)).map(p => p.type).filter(p => ['year', 'month', 'day'].includes(p)) : [] };
 }

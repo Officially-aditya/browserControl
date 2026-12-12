@@ -36,13 +36,13 @@ describe.skipIf(process.env.TEST_PROFILE_CHROME !== '1')('profile map filling in
       send: vi.fn((method, params) => controller.session.send(method, params)),
       ensureAttached: async () => 1, attachedTabId: 1, controlContextEpoch: 1, visualEpoch: 1, paused: false,
       sleep: async () => {}, keyHoldMs: () => 0, charFlightMs: () => 0, wordPauseMs: () => 0, shortcutHoldMs: () => 0,
-      humanMouseMoveTo: async () => {}, preClickDelayMs: () => 0, clickHoldMs: () => 0,
+      preClickDelayMs: () => 0, clickHoldMs: () => 0,
       clickJitter: () => ({ dx: 0, dy: 0 }), humanClickPoint, RANDOMIZED_CLICK_POINT_SCRIPT: '() => null',
       viewport: async () => ({ width: 1280, height: 800 }), setPointerFromViewport: vi.fn(),
       invalidateVisualState: vi.fn(), snapshot: async () => ({ observationId: 'fresh', dom: 'snapshot' }),
     };
     return new Function(...Object.keys(deps),
-      ['humanTypeText', 'dispatchKeys', 'dispatchClick', 'setProfile', 'fillProfile'].map(functionSource).join('\n')
+      ['humanTypeText', 'dispatchKeys', 'humanMouseMoveTo', 'dispatchClick', 'setProfile', 'fillProfile'].map(functionSource).join('\n')
       + '; return { set: setProfile, fill: fillProfile, pause: () => paused = true };')(...Object.values(deps));
   }
   async function page(html, setup = '') {
@@ -91,6 +91,20 @@ describe.skipIf(process.env.TEST_PROFILE_CHROME !== '1')('profile map filling in
     const again = await h.fill({}, 'local');
     expect(again.filled).toEqual([]);
     expect(again.alreadyFilled.length).toBeGreaterThan(8);
+  });
+
+  it('uses the wrapping label for a native select and keeps sibling questions separate', async () => {
+    await page('<form><label><span>City</span><select><option>Choose</option><option>Puducherry</option>' +
+      '<optgroup disabled label="Unavailable"><option>Punjab</option></optgroup>' +
+      '<option value="opaque">Pune</option></select></label><label>Favourite color<input value="Blue"></label></form>',
+      'window.changes = []; document.querySelector("select").onchange = e => { if (e.isTrusted) changes.push(e.target.value); };');
+    const h = harness();
+    h.set({ values: { city: 'Pune' } }, 'local');
+    const result = await h.fill({}, 'local');
+    expect(result.filled).toEqual([expect.objectContaining({ question: 'City', key: 'city' })]);
+    expect(result.remaining).toEqual([expect.objectContaining({ question: 'Favourite color', reason: 'map_miss' })]);
+    expect(await value('[changes.at(-1), document.querySelector("select").value, document.querySelector("input").value]'))
+      .toEqual(['opaque', 'opaque', 'Blue']);
   });
 
   it('enters native and explicitly formatted text dates through real keyboard events', async () => {

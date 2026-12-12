@@ -1788,12 +1788,23 @@ async function fillProfile(params, source) {
       const focus = ['type', 'date', 'select'].includes(plan.kind);
       const rect = await evaluate('(' + profileTarget.toString() + ')(' + JSON.stringify(plan.control.token) + ', ' + focus + ')');
       if (plan.kind === 'select') {
-        const enabled = plan.control.options.filter(option => !option.disabled);
-        const index = enabled.findIndex(option => option.index === plan.option.index);
-        const fromEnd = enabled.length - 1 - index < index;
-        await key([fromEnd ? 'End' : 'Home']);
-        for (let i = 0, count = fromEnd ? enabled.length - 1 - index : index; i < count; i++) {
-          await key([fromEnd ? 'ArrowUp' : 'ArrowDown']);
+        if (rect.useTypeAhead) {
+          // macOS opens a native popup on ArrowDown. Type only until the option matches.
+          for (const char of plan.option.label) {
+            const index = await evaluate('document.activeElement === globalThis.__browserControlProfileNodes.nodes.get('
+              + JSON.stringify(plan.control.token) + ') ? document.activeElement.selectedIndex : null');
+            if (index === null) throw new Error('Profile dropdown lost focus');
+            if (index === plan.option.index) break;
+            await key([char]);
+          }
+        } else {
+          const enabled = plan.control.options.filter(option => !option.disabled);
+          const index = enabled.findIndex(option => option.index === plan.option.index);
+          const fromEnd = enabled.length - 1 - index < index;
+          await key([fromEnd ? 'End' : 'Home']);
+          for (let i = 0, count = fromEnd ? enabled.length - 1 - index : index; i < count; i++) {
+            await key([fromEnd ? 'ArrowUp' : 'ArrowDown']);
+          }
         }
         await key(['Tab']);
       } else if (plan.kind === 'date') {
